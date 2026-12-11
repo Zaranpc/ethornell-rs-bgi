@@ -773,6 +773,33 @@ pub(crate) fn blit_decoded_image_raw_copy(
     }
 }
 
+/// YukiHub: nearest-neighbour stretch used when a transition pairs bitmaps the
+/// target drew at different sizes (episode mode mixes a 4:3 canvas with a 16:9
+/// window capture). The original engine tolerates the mismatch; scaling the
+/// secondary keeps the crossfade defined instead of aborting the script.
+pub(crate) fn stretch_decoded_image(image: &DecodedImage, width: u32, height: u32) -> DecodedImage {
+    if image.width == width && image.height == height {
+        return image.clone();
+    }
+    let mut out = DecodedImage {
+        width,
+        height,
+        rgba: vec![0; width as usize * height as usize * 4],
+    };
+    if width == 0 || height == 0 || image.width == 0 || image.height == 0 {
+        return out;
+    }
+    for y in 0..height as usize {
+        let sy = y * image.height as usize / height as usize;
+        for x in 0..width as usize {
+            let sx = x * image.width as usize / width as usize;
+            let src = (sy * image.width as usize + sx) * 4;
+            let dst = (y * width as usize + x) * 4;
+            out.rgba[dst..dst + 4].copy_from_slice(&image.rgba[src..src + 4]);
+        }
+    }
+    out
+}
 pub(crate) fn crossfade_decoded_images(
     primary: &DecodedImage,
     secondary: &DecodedImage,

@@ -34,6 +34,45 @@ pub(crate) fn authorized_archive_arg(archive: &str) -> bool {
         || matches!(normalized.as_str(), "bgi-resource/" | "bgi-user/")
         || (!normalized.contains(['/', ':', '\0']) && !normalized.starts_with('.'))
 }
+
+/// Relative name of a game-root-relative logical path inside the private user
+/// overlay. Native installations write configuration, diagnostics and saves
+/// below the primary install root; the Android policy keeps that tree
+/// read-only, so those writes are persisted in the user root at the same
+/// relative name instead of failing the script. Mirrors the BGI overlay policy
+/// CrySirror keeps in its integrated runtime (MPL-2.0); see docs/BGI.md there.
+pub(crate) fn overlay_relative(path: &str) -> Option<String> {
+    let normalized = path.replace('\\', "/");
+    if normalized.starts_with("bgi-user/") {
+        return None;
+    }
+    let mut relative = normalized
+        .strip_prefix("bgi-resource/")
+        .unwrap_or(&normalized);
+    for prefix in ["C:/Game/", "c:/game/"] {
+        if let Some(rest) = relative.strip_prefix(prefix) {
+            relative = rest;
+        }
+    }
+    if let Some((drive, rest)) = relative.split_once(":/") {
+        if drive.len() == 1 {
+            relative = rest;
+        } else {
+            return None;
+        }
+    }
+    let relative = relative.trim_start_matches('/');
+    if relative.is_empty() {
+        return None;
+    }
+    Some(relative.to_string())
+}
+
+/// `bgi-user/<relative>` target for a game-root logical path.
+pub(crate) fn overlay_name(path: &str) -> Option<String> {
+    overlay_relative(path).map(|relative| format!("bgi-user/{relative}"))
+}
+
 pub(crate) fn scoped_name(archive: &str, file: &str) -> Option<String> {
     let normalized = archive.replace('\\', "/");
     let name = file.replace('\\', "/");
@@ -353,6 +392,27 @@ pub(crate) fn runtime_file_exists_from_root(
         if policy.user_metadata(&name).is_some_and(|m| m.is_file()) {
             return true;
         }
+        // Game-root writes are redirected into the private user overlay.
+        if let Some(overlay) = overlay_name(&name)
+            && policy.user_metadata(&overlay).is_some_and(|m| m.is_file())
+        {
+            return true;
+        }
+        // Loose files in the resource root are not part of the archive index
+        // built from the restricted tree, but the original engine's
+        // FileExists probe sees them. BGI bootstrap scripts use this answer to
+        // choose the standalone vs launcher layout: title._bp checks for the
+        // game's own .exe and otherwise calls 80:E1 RestartWithCommand("BGI.exe"),
+        // which a host-driven runtime cannot perform (Android would fatal).
+        let resource_name = name.replace('\\', "/");
+        if !resource_name.starts_with("bgi-resource/")
+            && !resource_name.starts_with("bgi-user/")
+            && policy
+                .metadata(&format!("bgi-resource/{resource_name}"))
+                .is_some_and(|m| m.is_file())
+        {
+            return true;
+        }
         if name.replace('\\', "/").starts_with("bgi-") {
             return false;
         }
@@ -432,6 +492,12 @@ pub(crate) fn read_runtime_bytes(
         // existence and size queries. Original installed saves stay separate.
         let file = super::file_policy::user_data_alias(&scoped_name(archive, file)?);
         let file = file.as_str();
+        // Game-root writes live in the private user overlay; read them first.
+        if let Some(overlay) = overlay_name(file)
+            && let Ok(bytes) = policy.read_loose(&overlay)
+        {
+            return Some(bytes);
+        }
         match policy.read_loose(file) {
             Ok(bytes) => return Some(bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

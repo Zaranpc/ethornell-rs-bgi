@@ -2,6 +2,10 @@
 mod network;
 // A scoped per-session policy. Desktop calls have no policy. Host calls install
 // it with an RAII guard, including during bootstrap and all native dispatch.
+#[cfg(fd_policy)]
+mod directory_index;
+#[cfg(fd_policy)]
+use directory_index::{DirectoryProbeIndex, InvalidateOnDrop, open_resolved};
 use std::{
     cell::RefCell,
     io::{self, Write},
@@ -49,6 +53,10 @@ pub(crate) struct FilePolicy {
     resource_dir: std::sync::Arc<std::fs::File>,
     #[cfg(fd_policy)]
     user_dir: std::sync::Arc<std::fs::File>,
+    #[cfg(fd_policy)]
+    user_index: std::sync::Arc<std::sync::Mutex<DirectoryProbeIndex>>,
+    #[cfg(fd_policy)]
+    resource_index: std::sync::Arc<std::sync::Mutex<DirectoryProbeIndex>>,
     #[cfg(hosted_files)]
     hosted: std::sync::Arc<hosted::HostedRoots>,
 }
@@ -97,7 +105,7 @@ pub(crate) fn user_data_alias(name: &str) -> String {
     let normalized=name.replace('\\',"/");
     if let Some(rest)=normalized.strip_prefix("bgi-resource/") {
         let first=rest.split('/').next().unwrap_or("");
-        if first.eq_ignore_ascii_case("UserData") || rest.eq_ignore_ascii_case("BGI.gdb") {
+        if first.eq_ignore_ascii_case("UserData") || rest.eq_ignore_ascii_case("BGI.gdb") || rest.eq_ignore_ascii_case("BGIError.txt") {
             return format!("bgi-user/{rest}");
         }
     }
@@ -241,10 +249,63 @@ fn walk_directory(
 }
 
 #[cfg(fd_policy)]
+fn read_directory_names(dir: &std::fs::File) -> io::Result<Vec<std::ffi::CString>> {
+    use std::{
+        ffi::CString,
+        os::fd::{AsRawFd, FromRawFd, IntoRawFd},
+    };
+    let dot = CString::new(".").unwrap();
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            dot.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let stream = unsafe { libc::fdopendir(file.as_raw_fd()) };
+    if stream.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let _ = file.into_raw_fd();
+    struct Close(*mut libc::DIR);
+    impl Drop for Close {
+        fn drop(&mut self) {
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+    let _close = Close(stream);
+    let mut names = Vec::new();
+    loop {
+        let entry = next_dir_entry(stream)?;
+        if entry.is_null() {
+            break;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+            continue;
+        }
+        names.push(name.to_owned());
+        if names.len() > 100_000 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "directory entry budget exceeded",
+            ));
+        }
+    }
+    Ok(names)
+}
+#[cfg(fd_policy)]
 fn case_component(
     dir: &std::fs::File,
     requested: &std::ffi::OsStr,
 ) -> io::Result<std::ffi::CString> {
+    crate::host_runtime::set_step_phase("pm.case_component");
     use std::{
         ffi::{CStr, CString},
         os::{
@@ -387,58 +448,32 @@ impl FilePolicy {
         }
         Ok(bytes)
     }
+    fn user_mutation(&self) -> InvalidateOnDrop<'_> {
+        InvalidateOnDrop(self.user_index.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     fn open_relative(
         &self,
         root: &std::fs::File,
         name: &str,
         directory: bool,
     ) -> io::Result<std::fs::File> {
-        use std::{
-            ffi::CString,
-            os::fd::{AsRawFd, FromRawFd},
-            os::unix::ffi::OsStrExt,
+        let rel = relative(name).ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?;
+        let index = if std::ptr::eq(root, self.user_dir.as_ref()) {
+            &self.user_index
+        } else {
+            debug_assert!(std::ptr::eq(root, self.resource_dir.as_ref()));
+            &self.resource_index
         };
-        let normalized = name.replace('\\', "/");
-        let rel = relative(&normalized)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?;
-        let mut dir = root.try_clone()?;
-        let parts = rel
-            .components()
-            .filter_map(|c| {
-                if let Component::Normal(n) = c {
-                    Some(n)
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
-        if parts.is_empty() && directory {
-            return Ok(dir);
-        }
-        if parts.is_empty() {
+        let mut index = index.lock().unwrap_or_else(|e| e.into_inner());
+        let resolved = index.resolve(root, &rel)?;
+        #[cfg(test)]
+        { index.walks += 1; }
+        let file = open_resolved(root, &resolved, directory)?;
+        if !directory && !file.metadata()?.is_file() {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
-        for (i, part) in parts.iter().enumerate() {
-            let c = case_component(&dir, part)?;
-            let flags = libc::O_RDONLY
-                | libc::O_NOFOLLOW
-                | libc::O_CLOEXEC
-                | libc::O_NONBLOCK
-                | if i + 1 < parts.len() || directory {
-                    libc::O_DIRECTORY
-                } else {
-                    0
-                };
-            let fd = unsafe { libc::openat(dir.as_raw_fd(), c.as_ptr(), flags) };
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            dir = unsafe { std::fs::File::from_raw_fd(fd) };
-        }
-        if !directory && !dir.metadata()?.is_file() {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput));
-        }
-        Ok(dir)
+        Ok(file)
     }
     #[cfg(all(test, unix))]
     pub fn open_manager(&self) -> ethornell_core::Result<ethornell_archive::ResourceManager> {
@@ -586,6 +621,8 @@ impl FilePolicy {
             user,
             resource_dir: std::sync::Arc::new(resource_dir),
             user_dir: std::sync::Arc::new(user_dir),
+            user_index: Default::default(),
+            resource_index: Default::default(),
         })
     }
     /// ResourceManager caches archive descriptors. Reject links before opening
@@ -604,6 +641,7 @@ impl FilePolicy {
         )
     }
     pub fn metadata(&self, name: &str) -> Option<PolicyMetadata> {
+        crate::host_runtime::set_step_phase("pm.metadata");
         #[cfg(any(feature="nfs",feature="smb"))]
         if let Some(net)=&self.network {
             let normalized=name.replace('\\',"/");
@@ -791,6 +829,7 @@ impl FilePolicy {
         Ok((dir, leaf))
     }
     pub fn create_directory(&self, name: &str) -> io::Result<()> {
+        let _mutation = self.user_mutation();
         use std::os::fd::AsRawFd;
         let (dir, name) = self.parent(name, false)?;
         if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) } < 0 {
@@ -806,6 +845,7 @@ impl FilePolicy {
             // tree is empty. Materialize only this authorized user directory,
             // not the original contents, before the script's writable probe.
             let marker=format!("{}/.probe-parent",normalized.trim_end_matches('/'));
+            let _mutation = self.user_mutation();
             let _=self.parent(&marker,true)?;
         }
         if normalized.starts_with("bgi-resource/") {
@@ -837,6 +877,7 @@ impl FilePolicy {
     }
     #[cfg(fd_policy)]
     pub fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        let _mutation = self.user_mutation();
         use std::os::fd::AsRawFd;
         // Both source and destination are resolved under the USER root; a
         // resource file cannot be moved into user storage or overwritten.
@@ -860,6 +901,7 @@ impl FilePolicy {
     }
     #[cfg(fd_policy)]
     pub fn delete(&self, name: &str) -> io::Result<()> {
+        let _mutation = self.user_mutation();
         use std::os::fd::AsRawFd;
         let (dir, name) = self.parent(name, false)?;
         if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } < 0 {
@@ -905,6 +947,7 @@ impl FilePolicy {
     /// atomic rename within that directory; no symlink parent can redirect IO.
     #[cfg(fd_policy)]
     pub fn atomic_write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        let _mutation = self.user_mutation();
         use std::{
             ffi::CString,
             os::fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -1158,6 +1201,94 @@ mod tests {
         assert_eq!(std::fs::read(p.resource.join("UserData/original.sud")).unwrap(),b"original");
         std::fs::remove_dir_all(base).unwrap();
     }
+    #[test]
+    fn native_save_scan_uses_two_directory_listings_per_root_and_no_walks_for_misses() {
+        use ethornell_vm::SysApi;
+        let (base, policy) = roots("save-scan");
+        for root in [&policy.resource, &policy.user] {
+            std::fs::create_dir(root.join("UserData")).unwrap();
+            std::fs::write(root.join("UserData/Present.sud"), b"present").unwrap();
+        }
+        let mut api = super::super::RuntimeTraceApi::new_with_native_root(
+            policy.open_manager().unwrap(), policy.resource.clone());
+        scope(&policy, || {
+            for _ in 0..2 {
+                for slot in 0..10_000 {
+                    assert!(!api.disk_file_exists(&format!(
+                        "bgi-resource\\USERDATA/AmairoChocolate3{slot:05}.sud"
+                    )));
+                }
+            }
+            for index in [&policy.user_index, &policy.resource_index] {
+                let index = index.lock().unwrap();
+                assert_eq!((index.listings, index.walks), (2, 0));
+            }
+            assert!(api.disk_file_exists("bgi-resource/UserData/present.SUD"));
+        });
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn indexed_user_misses_follow_mutations_and_are_session_local() {
+        use ethornell_vm::SysApi;
+        let (base, policy) = roots("indexed-save-mutations");
+        let mut api = super::super::RuntimeTraceApi::new_with_native_root(
+            policy.open_manager().unwrap(), policy.resource.clone());
+        let slot = "bgi-resource/UserData/Slot.sud";
+        let moved = "bgi-user/UserData/Nested/Moved.sud";
+        scope(&policy, || {
+            assert!(!api.disk_file_exists(slot));
+            assert!(policy.metadata("bgi-user/UserData").is_none());
+            policy.probe_writable("bgi-resource/UserData").unwrap();
+            assert!(policy.metadata("bgi-user/UserData").unwrap().is_dir());
+            assert!(!api.disk_file_exists(slot));
+            policy.clone().atomic_write(slot, b"private").unwrap();
+            assert!(api.disk_file_exists(slot));
+            assert!(!api.disk_file_exists(moved));
+            policy.create_directory("bgi-user/UserData/Nested").unwrap();
+            assert!(policy.metadata("bgi-user/UserData/Nested").unwrap().is_dir());
+            policy.rename(slot, moved).unwrap();
+            assert!(!api.disk_file_exists(slot));
+            assert!(api.disk_file_exists(moved));
+            policy.delete(moved).unwrap();
+            assert!(!api.disk_file_exists(moved));
+        });
+        // The negative cached by one policy must not leak to another.
+        let (other, other_policy) = roots("other-indexed-saves");
+        other_policy.atomic_write(slot, b"different session").unwrap();
+        scope(&other_policy, || assert!(api.disk_file_exists(slot)));
+        std::fs::remove_dir_all(other).unwrap();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn indexed_hits_require_live_nofollow_walk_and_exact_case_wins() {
+        use std::os::unix::fs::symlink;
+        let (base, policy) = roots("indexed-save-case-link");
+        let dir = policy.user.join("UserData");
+        let outside = base.join("outside");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("Slot.sud"), b"outside").unwrap();
+        std::fs::write(dir.join("Slot.sud"), b"exact").unwrap();
+        std::fs::write(dir.join("SLOT.sud"), b"alternate").unwrap();
+        std::fs::write(dir.join(".ethornell-hidden"), b"private internal file").unwrap();
+        let ambiguous = std::fs::read_dir(&dir).unwrap().count() == 3;
+        assert!(policy.metadata("bgi-user/UserData/Slot.sud").unwrap().is_file());
+        if ambiguous {
+            assert!(policy.metadata("bgi-user/UserData/SLOT.sud").unwrap().is_file());
+            assert!(policy.metadata("bgi-user/UserData/slot.sud").is_none());
+        }
+        for denied in ["bgi-user/UserData/.ETHORNELL-hidden", "bgi-user/UserData/../outside"] {
+            assert!(policy.metadata(denied).is_none(), "{denied}");
+        }
+        std::fs::rename(&dir, policy.user.join("OldUserData")).unwrap();
+        symlink(&outside, &dir).unwrap();
+        assert!(policy.metadata("bgi-user/UserData/Slot.sud").is_none());
+        assert!(policy.read_loose("bgi-user/UserData/Slot.sud").is_err());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn native_userdata_directory_queries_follow_private_saves_across_reopen() {
         use ethornell_vm::{SysApi, NativeCallFrame, NativeOpcode, Value};

@@ -123,7 +123,7 @@ use graph::{
     blit_decoded_image_format1_to_format2, blit_decoded_image_format2_source_over,
     blit_decoded_image_parameter, blit_decoded_image_raw_copy, crop_decoded_image,
     crossfade_decoded_images, fit_decoded_image_canvas, fixed_16_to_f32, native_draw_order,
-    scale_decoded_image_fixed,
+    scale_decoded_image_fixed, stretch_decoded_image,
 };
 use graph_defaults::{GraphRuntimeDefaults, SurfaceTextState};
 use graph_group::GraphGroupState;
@@ -2874,6 +2874,10 @@ impl RuntimeTraceApi {
     fn record_call(&mut self, group: u8, id: u16) {
         self.total_native_calls = self.total_native_calls.wrapping_add(1);
         self.last_native_call = Some(ethornell_vm::NativeOpcode { group, id });
+        LAST_NATIVE_DIAGNOSTIC.store(
+            (u32::from(group) << 16) | u32::from(id),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         if !self.call_coverage_enabled {
             return;
         }
@@ -3038,6 +3042,14 @@ impl RuntimeTraceApi {
                 return -1;
             };
             let explicit = name.replace('\\', "/").starts_with("bgi-");
+            // Game-root writes live in the private overlay; report their size
+            // before falling back to archive/installed entries.
+            if let Some(overlay) = user_files::overlay_name(&name)
+                && let Some(meta) = policy.user_metadata(&overlay)
+                && meta.is_file()
+            {
+                return meta.len().min(i32::MAX as u64) as i32;
+            }
             let metadata = policy.user_metadata(&name).or_else(|| {
                 if explicit {
                     None
@@ -8537,15 +8549,24 @@ impl RuntimeTraceApi {
         let image = {
             let primary = self.graph_bitmap_pixels(transition.primary_resource)?;
             let secondary = self.graph_bitmap_pixels(transition.secondary_resource)?;
-            if (primary.width, primary.height) != (secondary.width, secondary.height) {
+            // Episode-mode transitions pair a 4:3 work canvas with a 16:9
+            // window capture; the target blends them anyway. Scale the
+            // secondary to the primary canvas instead of dropping the node.
+            let secondary = if (primary.width, primary.height) != (secondary.width, secondary.height) {
                 tracing::warn!(
                     node,
                     primary = ?(primary.width, primary.height),
                     secondary = ?(secondary.width, secondary.height),
-                    "sprite mode-1 source dimensions do not match"
+                    "sprite mode-1 source dimensions do not match; scaling secondary"
                 );
-                return None;
-            }
+                std::borrow::Cow::Owned(stretch_decoded_image(
+                    &secondary,
+                    primary.width,
+                    primary.height,
+                ))
+            } else {
+                secondary
+            };
             static TRACE_GAPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if !matches!(transition.blend_selector, -1..=3)
                 && *TRACE_GAPS.get_or_init(|| std::env::var_os("TRACE_REVERSE_GAPS").is_some())
@@ -23511,7 +23532,73 @@ impl RuntimeTraceApi {
     }
 }
 
+/// YukiHub watchdog: last dispatched native opcode (group << 16 | id).
+/// 0 = none yet. Read from another thread while the engine may be stuck.
+static LAST_NATIVE_DIAGNOSTIC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// YukiHub watchdog: arguments of the last Sys80:34 FileExists probe.
+static LAST_FILE_EXISTS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+pub fn vm_diagnostic_phase() -> String {
+    ethornell_vm::diagnostic::phase()
+}
+pub fn vm_file_exists_args() -> String {
+    ethornell_vm::diagnostic::file_exists_args()
+}
+pub fn current_file_exists_diagnostic() -> String {
+    LAST_FILE_EXISTS
+        .lock()
+        .map(|text| text.clone())
+        .unwrap_or_default()
+}
+/// Lock-free packed opcode for native crash handlers (group << 16 | id).
+pub fn current_native_call_raw() -> u32 {
+    LAST_NATIVE_DIAGNOSTIC.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub fn current_native_call_diagnostic() -> Option<(u8, u16)> {
+    let value = LAST_NATIVE_DIAGNOSTIC.load(std::sync::atomic::Ordering::Relaxed);
+    (value != 0).then(|| ((value >> 16) as u8, value as u16))
+}
 impl ethornell_vm::SysApi for RuntimeTraceApi {
+    /// YukiHub: drive the BCS shadow interpreter from the VM's decoded script
+    /// loads. Android builds cannot set ETHORNELL_SCENARIO_SHADOW, and archive
+    /// scripts never pass through `load_file_bytes`, so this is the only place
+    /// where every story script becomes visible.
+    fn note_scenario_file(&mut self, file: &str, bytes: &[u8]) {
+        tracing::info!(
+            file,
+            bytes = bytes.len(),
+            head = %String::from_utf8_lossy(&bytes[..bytes.len().min(24)]),
+            "note_scenario_file"
+        );
+        if ethornell_script::bcs::parse_bcs(bytes).is_none() {
+            tracing::info!(file, "note_scenario_file not bcs");
+            return;
+        }
+        let lower = file.to_ascii_lowercase();
+        // The engine starts a route by executing `setupforepisode._bs`; the
+        // story script itself (`AC3_xx`) is only reached from there.
+        let story = lower.starts_with("ac3_") || lower.contains("setupforepisode");
+        let playback_done = self
+            .scenario_playback
+            .as_ref()
+            .map(|playback| playback.is_completed())
+            .unwrap_or(true);
+        if story {
+            if playback_done {
+                if self.title_ui_active && self.title_scenario_requested {
+                    self.depart_title_ui_for_scenario(file);
+                }
+                self.scenario_bootstrapped = false;
+                self.start_scenario_playback("<bcs>", file, bytes);
+            }
+            return;
+        }
+        if let Some(playback) = self.scenario_playback.as_mut()
+            && playback.append_bcs(bytes).is_some()
+        {
+            self.scenario_loaded_scripts.insert(file.to_string());
+        }
+    }
+
     fn allow_direct_filesystem_fallback(&self) -> bool {
         !self.host.enabled
     }
@@ -23526,6 +23613,13 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
     }
     fn probe_directory_writable(&mut self, path: &str) -> bool {
         if let Some(policy) = file_policy::active() {
+            // Game-root configuration/save directories are writable through
+            // the private user overlay, so probe the overlay target.
+            if let Some(overlay) = user_files::overlay_name(path) {
+                if policy.probe_writable(&overlay).is_ok() {
+                    return true;
+                }
+            }
             let result = policy.probe_writable(path);
             #[cfg(test)]
             if std::env::var_os("ETHORNELL_RESTRICTED_REPRO_GAME").is_some() {
@@ -23723,23 +23817,47 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
             found = bytes.is_some(),
             "LoadFileBytes"
         );
-        if file.eq_ignore_ascii_case("main")
-            && let Some(bytes) = bytes.as_deref()
+        // YukiHub: the shadow BCS interpreter used to be a PC-debug feature
+        // behind ETHORNELL_SCENARIO_SHADOW=1, so Android builds never executed
+        // scenario scripts at all. Enable it by default (opt out with 0) and
+        // start playback on the first story script the game loads, because this
+        // game loads its system scripts as `makerlogo`/`framework._bs` instead
+        // of the `main` name the original gate expected.
+        let shadow_enabled = std::env::var("ETHORNELL_SCENARIO_SHADOW")
+            .ok()
+            .as_deref()
+            != Some("0");
+        let scenario_bytes = bytes.as_deref();
+        if shadow_enabled
+            && let Some(bytes) = scenario_bytes
         {
-            if self.title_ui_active && self.title_scenario_requested {
-                self.depart_title_ui_for_scenario(file);
+            let parses = ethornell_script::bcs::parse_bcs(bytes).is_some();
+            let is_main = file.eq_ignore_ascii_case("main");
+            let lower_file = file.to_ascii_lowercase();
+            let lower_archive = resolved_archive.to_ascii_lowercase();
+            let looks_like_story = lower_file.starts_with("ac3_")
+                || lower_archive.starts_with("data0111")
+                || lower_archive.starts_with("data0112")
+                || lower_archive.starts_with("data0113");
+            if is_main {
+                if self.title_ui_active && self.title_scenario_requested {
+                    self.depart_title_ui_for_scenario(file);
+                }
+                self.scenario_bootstrapped = true;
             }
-            self.scenario_bootstrapped = true;
-            if std::env::var("ETHORNELL_SCENARIO_SHADOW").ok().as_deref() == Some("1") {
-                if self.title_ui_departed {
-                    self.start_scenario_playback(&resolved_archive, file, bytes);
-                } else {
-                    self.pending_scenario_bootstrap =
-                        Some((resolved_archive.clone(), file.to_string(), bytes.to_vec()));
-                    trace_graph!(
-                        self,
-                        "BCS playback bootstrap deferred {resolved_archive}:{file} requested={archive}"
-                    );
+            if parses && self.scenario_playback.is_none() && (is_main || looks_like_story) {
+                if self.title_ui_active && self.title_scenario_requested {
+                    self.depart_title_ui_for_scenario(file);
+                }
+                self.scenario_bootstrapped = true;
+                self.start_scenario_playback(&resolved_archive, file, bytes);
+            } else if parses
+                && let Some(playback) = self.scenario_playback.as_mut()
+            {
+                // Library scripts (`_TakeOverBG`, `_PresetBG`, ...) stay addressable
+                // so `resolve(name)` + `call` can enter them.
+                if playback.append_bcs(bytes).is_some() {
+                    self.scenario_loaded_scripts.insert(file.to_string());
                 }
             }
         }
@@ -23747,12 +23865,34 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
     }
 
     fn file_exists(&mut self, archive: &str, file: &str) -> bool {
-        self.cached_file_exists(archive, file)
+        crate::host_runtime::set_step_phase("file_exists");
+        if let Ok(mut text) = LAST_FILE_EXISTS.lock() {
+            text.clear();
+            text.push_str(&format!("{archive}|{file}"));
+            if text.len() > 160 {
+                text.truncate(160);
+            }
+        }
+        let result = self.cached_file_exists(archive, file);
+        crate::host_runtime::set_step_phase("frame.vm");
+        result
     }
 
     fn read_disk_file(&mut self, path: &str) -> Option<Vec<u8>> {
         if let Some(policy) = file_policy::active() {
-            return policy.read_loose(&file_policy::user_data_alias(path)).ok();
+            let normalized = path.replace('\\', "/");
+            let aliased = file_policy::user_data_alias(path);
+            if aliased != normalized {
+                return policy.read_loose(&aliased).ok();
+            }
+            // Reads see game-root writes from the private overlay first, then
+            // the read-only installed resources.
+            if let Some(overlay) = user_files::overlay_name(path)
+                && let Ok(bytes) = policy.read_loose(&overlay)
+            {
+                return Some(bytes);
+            }
+            return policy.read_loose(&normalized).ok();
         }
         let host = find_runtime_file_from_root(&self.manager, &self.native_root, "", path)?;
         host.is_file().then(|| std::fs::read(&host).ok()).flatten()
@@ -23760,12 +23900,65 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
 
     fn disk_file_exists(&mut self, path: &str) -> bool {
         if let Some(policy) = file_policy::active() {
-            return policy.user_metadata(path).is_some_and(|meta| !meta.is_dir());
+            let normalized = path.replace('\\', "/");
+            // Explicit virtual roots: private overlay first, then the
+            // read-only resource tree. Save-slot scans probe this path
+            // thousands of times per title screen, so keep it cheap.
+            if let Some(rest) = normalized
+                .strip_prefix("bgi-resource/")
+                .or_else(|| normalized.strip_prefix("bgi-user/"))
+            {
+                return policy
+                    .user_metadata(&format!("bgi-user/{rest}"))
+                    .is_some_and(|meta| !meta.is_dir())
+                    || policy
+                        .metadata(&format!("bgi-resource/{rest}"))
+                        .is_some_and(|meta| !meta.is_dir());
+            }
+            crate::host_runtime::set_step_phase("dfe.enter");
+            if policy.user_metadata(path).is_some_and(|meta| !meta.is_dir()) {
+                return true;
+            }
+            // Script paths may carry a Win32-style root even in the portable
+            // host ("C:\Game\" is the non-Windows alias of the resource root,
+            // see user_files::script_game_root). The policy only understands
+            // the bgi-resource/ and bgi-user/ virtual roots, so translate the
+            // common forms before probing the authorized resource tree. The
+            // original engine's FileExists sees loose root files; BGI boot
+            // scripts distinguish the standalone and launcher layouts with
+            // exactly this probe (title._bp otherwise calls 80:E1).
+            crate::host_runtime::set_step_phase("dfe.candidates");
+            let mut candidates: Vec<String> = Vec::new();
+            if !normalized.is_empty() {
+                candidates.push(format!("bgi-resource/{normalized}"));
+            }
+            for prefix in ["C:/Game/", "c:/game/"] {
+                if let Some(rest) = normalized.strip_prefix(prefix)
+                    && !rest.is_empty()
+                {
+                    candidates.push(format!("bgi-resource/{rest}"));
+                }
+            }
+            if let Some((drive, rest)) = normalized.split_once(":/")
+                && drive.len() == 1
+                && !rest.is_empty()
+            {
+                candidates.push(format!("bgi-resource/{rest}"));
+            }
+            for candidate in candidates {
+                crate::host_runtime::set_step_phase("dfe.metadata");
+                if policy
+                    .metadata(&candidate)
+                    .is_some_and(|meta| !meta.is_dir())
+                {
+                    return true;
+                }
+            }
+            return false;
         }
         find_runtime_file_from_root(&self.manager, &self.native_root, "", path)
             .is_some_and(|host| host.is_file())
     }
-
     fn read_archive_entry_raw(&mut self, archive: &str, entry: &str) -> Option<Vec<u8>> {
         if is_empty_archive_arg(archive) {
             return None;
@@ -23816,7 +24009,10 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
 
     fn directory_exists(&mut self, path: &str) -> bool {
         if let Some(policy) = file_policy::active() {
-            let result = policy.user_metadata(path).is_some_and(|m| m.is_dir());
+            let overlay_dir = user_files::overlay_name(path)
+                .and_then(|overlay| policy.user_metadata(&overlay))
+                .is_some_and(|m| m.is_dir());
+            let result = overlay_dir || policy.user_metadata(path).is_some_and(|m| m.is_dir());
             #[cfg(test)]
             if std::env::var_os("ETHORNELL_RESTRICTED_REPRO_GAME").is_some() {
                 eprintln!("local-only filesystem directory_exists path={path:?} result={result}");
@@ -24029,6 +24225,16 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
         };
         if !self.native_dialog_presentation {
             tracing::warn!(caption, message = text, "native message (offscreen; dialog suppressed)");
+            // YukiHub: script errors are reported through this message box after
+            // BGIError.txt; without a native dialog they used to be invisible to
+            // the host. Forward the text as a diagnostic event so the host can
+            // log it (kind 1 needs no response).
+            let mut diagnostic = String::new();
+            if !caption.is_empty() {
+                diagnostic.push_str(&format!("[{caption}] "));
+            }
+            diagnostic.push_str(text);
+            self.host.diagnostic(diagnostic);
             return;
         }
         host_dialog::show_message(
@@ -24049,11 +24255,33 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
 
     fn write_file_bytes(&mut self, path: &str, bytes: &[u8]) -> bool {
         if let Some(policy) = file_policy::active() {
-            let result = policy.atomic_write(path, bytes);
+            let normalized = path.replace('\\', "/");
+            let aliased = file_policy::user_data_alias(path);
+            // Native installations write configuration, diagnostics and saves
+            // below the primary game root. Persist those logical writes in the
+            // private user overlay; the installed resource tree stays
+            // read-only. A write that names an existing installed asset is
+            // still rejected, so saves cannot shadow game data.
+            let target = if aliased != normalized {
+                aliased
+            } else if let Some(overlay) = user_files::overlay_name(path) {
+                let relative = overlay.strip_prefix("bgi-user/").unwrap_or(&overlay);
+                if policy
+                    .metadata(&format!("bgi-resource/{relative}"))
+                    .is_some_and(|meta| meta.is_file())
+                {
+                    normalized.clone()
+                } else {
+                    overlay
+                }
+            } else {
+                normalized.clone()
+            };
+            let result = policy.atomic_write(&target, bytes);
             #[cfg(test)]
             if std::env::var_os("ETHORNELL_RESTRICTED_REPRO_GAME").is_some() {
                 eprintln!(
-                    "local-only filesystem write path={path:?} bytes={} result={result:?}",
+                    "local-only filesystem write path={path:?} target={target:?} bytes={} result={result:?}",
                     bytes.len()
                 );
             }
@@ -24061,8 +24289,9 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
             self.file_exists_cache.clear();
             self.file_size_cache.clear();
             if !ok {
-                self.host
-                    .unsupported("save path denied or atomic write failed");
+                self.host.unsupported(&format!(
+                    "save path denied or atomic write failed: path={path:?} target={target:?} err={result:?}"
+                ));
             }
             return ok;
         }
@@ -25284,7 +25513,16 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
     }
 
     fn free_program(&mut self, program: ethornell_vm::Value) {
-        tracing::info!(program = ?value_summary(&program), "FreeProgram");
+        let summary = value_summary(&program);
+        tracing::info!(program = ?summary, "FreeProgram");
+        if summary.contains("scrmain._bp") || summary.contains("episode._bp") {
+            let recent = ethornell_vm::recent_native_dispatch();
+            tracing::warn!(
+                program = ?summary,
+                recent = ?recent,
+                "RecentNativeDispatchAtProgramRelease"
+            );
+        }
     }
 
     fn dispatch_object_event(
@@ -27495,8 +27733,28 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                         "無効なウィンドウハンドルが指定されました"
                     )));
                 };
+                // The target recreates the destination bitmap at the window
+                // size. Some scripts first create it at a different canvas
+                // size (episode mode uses a 4:3 work buffer); forcing the
+                // window size then makes a later dual-bitmap configure fail
+                // with mismatched sizes. Keep the script's canvas and compose
+                // the window content into it, which is visually equivalent and
+                // lets the scene continue.
+                let existing = self.bitmap_dimensions.get(&destination_bitmap).copied();
+                let capture_size = match existing {
+                    Some(size) if size != window_size => {
+                        tracing::warn!(
+                            destination_bitmap,
+                            ?size,
+                            ?window_size,
+                            "GraphRenderWindowToBitmap keeps script canvas size"
+                        );
+                        size
+                    }
+                    _ => window_size,
+                };
                 self.bitmap_dimensions
-                    .insert(destination_bitmap, window_size);
+                    .insert(destination_bitmap, capture_size);
                 let rendered =
                     self.render_graph_object_to_bitmap(source_window, destination_bitmap);
                 self.bitmap_formats.insert(destination_bitmap, 2);
@@ -27912,6 +28170,13 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 };
                 let valid = native_width.wrapping_sub(1) <= 0x77F
                     && native_height.wrapping_sub(1) <= 0x7FFF;
+                tracing::info!(
+                    width,
+                    height,
+                    native_width,
+                    native_height,
+                    "GraphCreateWindowObject"
+                );
                 let handle = valid
                     .then(|| self.alloc_window_surface(native_width as i32, native_height as i32))
                     .flatten();
@@ -28316,7 +28581,7 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                         "create bitmap #{bitmap_id} {width}x{height} format={format:?}"
                     );
                 }
-                if bitmap_id < 128 {
+                if bitmap_id < 128 || width >= 640 || height >= 640 {
                     tracing::info!(bitmap_id, width, height, ?format, "GraphCreateBitmap");
                 } else {
                     tracing::debug!(bitmap_id, width, height, ?format, "GraphCreateBitmap");
@@ -29873,7 +30138,7 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 let y = int(18);
                 let text = args.get(17).and_then(value_to_string);
                 let auxiliary_text = args.get(14).and_then(value_to_string);
-                let font = int(12);
+                let font = self.native_user.resolve_font_id(int(12));
                 let size = int(11);
                 let horizontal_scale = int(10);
                 let fail = |text: String| Err(ethornell_vm::VmError::Runtime(text));

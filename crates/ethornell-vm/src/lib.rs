@@ -38,6 +38,7 @@ mod input;
 mod local_window;
 pub use local_window::VmMemory;
 mod logic;
+pub mod diagnostic;
 pub mod native_call;
 pub mod native_input;
 pub mod native_motion;
@@ -110,6 +111,33 @@ enum Operand {
 /// CThread before continuing with the next scheduler entry.
 pub const TARGET_COOPERATIVE_QUANTUM_STEPS: usize = 0x100000;
 pub const DEFAULT_COOPERATIVE_WATCHDOG_STEPS: usize = TARGET_COOPERATIVE_QUANTUM_STEPS;
+/// YukiHub: rolling window of the most recent native selectors, dumped when a
+/// scenario program unwinds so a device log shows what the failing script called.
+static RECENT_NATIVE_DISPATCH: std::sync::Mutex<Option<std::collections::VecDeque<u32>>> =
+    std::sync::Mutex::new(None);
+
+pub(crate) fn record_native_dispatch(group: u8, id: u16) {
+    if let Ok(mut recent) = RECENT_NATIVE_DISPATCH.lock() {
+        let ring = recent.get_or_insert_with(std::collections::VecDeque::new);
+        if ring.len() >= 128 {
+            ring.pop_front();
+        }
+        ring.push_back((u32::from(group) << 16) | u32::from(id));
+    }
+}
+
+/// Recent native selectors as `0xGGII` strings, oldest first.
+pub fn recent_native_dispatch() -> Vec<String> {
+    RECENT_NATIVE_DISPATCH
+        .lock()
+        .ok()
+        .and_then(|recent| {
+            recent
+                .as_ref()
+                .map(|ring| ring.iter().map(|value| format!("0x{value:06X}")).collect())
+        })
+        .unwrap_or_default()
+}
 static NEXT_VM_TRACE_ID: AtomicU64 = AtomicU64::new(1);
 
 pub type VmResult<T> = std::result::Result<T, VmError>;
@@ -537,6 +565,9 @@ pub trait SysApi {
         Ok(())
     }
 
+    /// YukiHub: called with every decoded scenario script the VM loads, so the
+    /// host can run its BCS shadow interpreter (Android has no env switches).
+    fn note_scenario_file(&mut self, _file: &str, _bytes: &[u8]) {}
     fn load_file_bytes(&mut self, _archive: &str, _file: &str) -> Option<Vec<u8>> {
         None
     }
@@ -2507,6 +2538,14 @@ pub struct Vm {
     mediation_programs: BTreeMap<u8, BpProgram>,
     record_tables: BTreeMap<u32, records::RecordTableState>,
     next_record_table_handle: u32,
+    /// YukiHub: engine-owned function table for scenario sub registration when
+    /// the shipped game never opens one from script (target does it natively).
+    engine_function_table: u32,
+    /// YukiHub: slot learned from the game opening a record table with
+    /// record size 8 (the .bcs function table; 1832 in BGI 1.678 games).
+    script_function_table_slot: u32,
+    /// YukiHub: number of .bcs scripts registered so far (descriptor script index).
+    script_register_count: u32,
     indexed_record_tables: BTreeMap<u32, records::IndexedRecordState>,
     next_indexed_record_handle: u32,
     system80_shared: Arc<Mutex<system80_state::System80SharedState>>,
@@ -9142,6 +9181,7 @@ impl Vm {
             self.clear_shadow_values(buffer, count);
             if offset == 0 {
                 self.scenario_loaded_file_preprocess(file, buffer, &bytes[..count])?;
+                api.note_scenario_file(file, &bytes[..count]);
             }
         }
 
@@ -12933,9 +12973,19 @@ impl Vm {
     }
 
     fn jump_target(&self, program: &BpProgram, target: u32) -> VmResult<usize> {
-        program.labels.get(&target).copied().ok_or_else(|| {
-            VmError::Runtime(format!("jump target 0x{target:08X} is not an instruction"))
-        })
+        if let Some(index) = program.labels.get(&target).copied() {
+            return Ok(index);
+        }
+        if let Some(script) = self.bcs_script_for_address(target) {
+            tracing::info!(
+                target = format_args!("0x{target:08X}"),
+                script,
+                "BCS code call target"
+            );
+        }
+        Err(VmError::Runtime(format!(
+            "jump target 0x{target:08X} is not an instruction"
+        )))
     }
 
     fn jump_target_index(&self, program_index: usize, target: u32) -> VmResult<usize> {
@@ -12947,6 +12997,20 @@ impl Vm {
     }
 
     fn note_call(&mut self, kind: &str, group: u8, id: u16) {
+        crate::record_native_dispatch(group, id);
+        // YukiHub: log the first dispatch of every native selector so an
+        // Android log shows exactly which engine calls a failing script makes.
+        {
+            static SEEN: std::sync::Mutex<Option<std::collections::HashSet<u32>>> =
+                std::sync::Mutex::new(None);
+            if let Ok(mut seen) = SEEN.lock() {
+                let set = seen.get_or_insert_with(std::collections::HashSet::new);
+                let key = (u32::from(group) << 16) | u32::from(id);
+                if set.len() < 4096 && set.insert(key) {
+                    tracing::info!(group, id, kind, "NativeDispatch");
+                }
+            }
+        }
         self.system81_shared.lock().expect("system81 state poisoned").diagnostics.count(self.native_abi_profile,group,id);
         if !self.collect_diagnostics {
             return;
@@ -12959,6 +13023,17 @@ impl Vm {
     }
 
     fn note_stub(&mut self, kind: &str, group: u8, id: u16) {
+        {
+            static STUBS: std::sync::Mutex<Option<std::collections::HashSet<u32>>> =
+                std::sync::Mutex::new(None);
+            if let Ok(mut stubs) = STUBS.lock() {
+                let set = stubs.get_or_insert_with(std::collections::HashSet::new);
+                let key = (u32::from(group) << 16) | u32::from(id);
+                if set.len() < 1024 && set.insert(key) {
+                    tracing::warn!(group, id, kind, "NativeDispatchStub");
+                }
+            }
+        }
         *self
             .stubs
             .entry(format!("{kind}:0x{group:02X}:0x{id:02X}"))

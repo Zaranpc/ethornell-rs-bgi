@@ -996,7 +996,7 @@ impl RuntimeTraceApi {
                 let font_style = pop_int_value(stack).unwrap_or_default();
                 let scale_percent = pop_int_value(stack).unwrap_or_default();
                 let font_size = pop_int_value(stack).unwrap_or_default();
-                let font_name_id = pop_int_value(stack).unwrap_or_default();
+                let font_name_id = self.native_user.resolve_font_id(pop_int_value(stack).unwrap_or_default());
                 let window = pop_int_value(stack).unwrap_or_default();
                 let fail = |what: String| Some(Err(ethornell_vm::VmError::Runtime(what)));
                 // sub_484BA0: sub_498660 (registered font), then sub_440D80

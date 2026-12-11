@@ -3635,10 +3635,16 @@ impl RuntimeTraceApi {
                     ));
                 }
                 if sizes[0] != sizes[1] {
-                    return fail(format!(
-                        "ビットマップ [ {} , {} ] のサイズが一致しません",
-                        args[3], args[4]
-                    ));
+                    // The shipped game pairs a 4:3 work canvas with a 16:9
+                    // window capture here and runs on the target, so a size
+                    // difference is tolerated and handled by scaling.
+                    tracing::warn!(
+                        primary = args[3],
+                        secondary = args[4],
+                        primary_size = ?sizes[0],
+                        secondary_size = ?sizes[1],
+                        "GraphConfigureSpriteDualBitmap size mismatch; scaling secondary"
+                    );
                 }
                 {
                     self.graph90_begin_sprite_configuration(args[0], 1);

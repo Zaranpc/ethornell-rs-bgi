@@ -514,15 +514,46 @@ impl Vm {
                 records: std::collections::BTreeMap::new(),
             },
         );
-        tracing::debug!(
+        tracing::info!(
             slot = format_args!("0x{slot:08X}"),
             record_size,
             handle,
             "RecordTableOpen"
         );
+        if record_size == 8 && slot != 0 {
+            self.script_function_table_slot = slot;
+        }
         Ok(0)
     }
 
+    /// YukiHub: the shipped engine opens its scenario function table from
+    /// native code, so no script-level `80:D0` reaches us before `.bcs`
+    /// library files register their subs. Own that table here instead of
+    /// writing into an unverified target global.
+    pub(crate) fn sys_engine_function_table(&mut self) -> u32 {
+        if self.engine_function_table != 0
+            && self
+                .record_tables
+                .contains_key(&self.value_key(self.engine_function_table))
+        {
+            return self.engine_function_table;
+        }
+        let handle = self.next_record_table_handle.max(1);
+        self.next_record_table_handle = handle.wrapping_add(1).max(1);
+        self.record_tables.insert(
+            self.value_key(handle),
+            RecordTableState {
+                slot: 0,
+                record_size: 8,
+                cursor: 0,
+                keys: std::collections::BTreeMap::new(),
+                records: std::collections::BTreeMap::new(),
+            },
+        );
+        self.engine_function_table = handle;
+        tracing::info!(handle, "ScenarioFunctionTableCreated");
+        handle
+    }
     pub(crate) fn sys_record_table_copy(
         &mut self,
         handle: u32,
@@ -588,6 +619,24 @@ impl Vm {
         0
     }
 
+    fn record_lookup(table: &RecordTableState, key: &Value, index: i32) -> Option<u32> {
+        match key {
+            Value::Ptr(0) | Value::Int(0) | Value::None => usize::try_from(index)
+                .ok()
+                .and_then(|position| table.keys.keys().copied().nth(position)),
+            Value::Str(text) => table
+                .keys
+                .iter()
+                .find_map(|(position, saved)| (saved == text).then_some(*position)),
+            value => {
+                let text = value.as_i32().to_string();
+                table
+                    .keys
+                    .iter()
+                    .find_map(|(position, saved)| (saved == &text).then_some(*position))
+            }
+        }
+    }
     pub(crate) fn sys_record_table_fetch(
         &mut self,
         dst: u32,
@@ -598,31 +647,74 @@ impl Vm {
         const TABLE_NOT_FOUND: i32 = 0x8000_0002u32 as i32;
         const RECORD_NOT_FOUND: i32 = 0x8000_0003u32 as i32;
         let handle_key = self.value_key(handle);
-        let Some(table) = self.record_tables.get(&handle_key) else {
-            return Ok(Value::Int(TABLE_NOT_FOUND));
-        };
-        let selected = match self.normalize_record_key(selector) {
-            Value::Ptr(0) | Value::Int(0) | Value::None => usize::try_from(index)
-                .ok()
-                .and_then(|index| table.keys.keys().copied().nth(index)),
-            Value::Str(key) => table
-                .keys
-                .iter()
-                .find_map(|(index, saved)| (saved == &key).then_some(*index)),
-            value => {
-                let key = value.as_i32().to_string();
-                table
-                    .keys
-                    .iter()
-                    .find_map(|(index, saved)| (saved == &key).then_some(*index))
+        let key_value = self.normalize_record_key(selector);
+        let mut saw_table = false;
+        let mut resolved = None;
+        if let Some(table) = self.record_tables.get(&handle_key) {
+            saw_table = true;
+            if let Some(selected) = Self::record_lookup(table, &key_value, index) {
+                resolved = Some((handle_key, selected));
             }
+        }
+        // YukiHub: the engine's own function table may live in a handle the
+        // game never sees (the target opened it in native code and only the
+        // name is used from script). Fall back to a same-shaped table that
+        // holds the requested name instead of reporting it missing.
+        if resolved.is_none() {
+            if let Value::Str(name) = &key_value {
+                for (table_key, table) in &self.record_tables {
+                    if *table_key == handle_key || table.record_size != 8 {
+                        continue;
+                    }
+                    if let Some(selected) = Self::record_lookup(table, &key_value, index) {
+                        tracing::info!(
+                            name,
+                            requested_handle = handle,
+                            used_table = *table_key,
+                            "RecordTableFetch cross-table function lookup"
+                        );
+                        resolved = Some((*table_key, selected));
+                        break;
+                    }
+                }
+            }
+        }
+        let Some((table_key, selected)) = resolved else {
+            static FETCH_MISS_LOG: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            if FETCH_MISS_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
+                tracing::info!(
+                    handle,
+                    has_table = saw_table,
+                    key = ?key_value,
+                    "RecordTableFetch miss"
+                );
+            }
+            return Ok(Value::Int(if saw_table { RECORD_NOT_FOUND } else { TABLE_NOT_FOUND }));
         };
-        let Some(selected) = selected else {
+        let Some(entry) = self
+            .record_tables
+            .get(&table_key)
+            .and_then(|table| table.records.get(&selected).cloned())
+        else {
             return Ok(Value::Int(RECORD_NOT_FOUND));
         };
-        let Some(entry) = table.records.get(&selected).cloned() else {
-            return Ok(Value::Int(RECORD_NOT_FOUND));
-        };
+        static FETCH_LOG: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        if entry.bytes.len() >= 8
+            && FETCH_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 300
+        {
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&entry.bytes[..8]);
+            tracing::info!(
+                handle,
+                table = table_key,
+                key = ?key_value,
+                descriptor_first = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+                descriptor_second = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+                "RecordTableFetch descriptor"
+            );
+        }
         self.restore_record(dst, &entry)?;
         Ok(Value::Int(0))
     }

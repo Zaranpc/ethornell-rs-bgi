@@ -436,22 +436,28 @@ impl Vm {
 
     /// Sys80:34 (sub_4893C0 -> sub_466B20): pops file, then archive.
     pub(crate) fn sys80_34_file_exists<A: SysApi>(&mut self, api: &mut A) -> VmResult<Value> {
+        crate::diagnostic::set_phase("fe.enter");
         let file = self.pop_string_lossy()?;
         let archive = self.pop_value()?;
         let archive = match archive {
             Value::Int(0) | Value::Ptr(0) | Value::None => None,
             other => Some(self.value_as_string_lossy(other)?),
         };
+        crate::diagnostic::set_file_exists_args(archive.as_deref(), &file);
+        crate::diagnostic::set_phase("fe.roots");
         let primary = self.resource_primary_root(api);
         let media = self.resource_media_root();
+        crate::diagnostic::set_phase("fe.branch");
         let found = match archive.as_deref() {
             Some(archive) => {
+                crate::diagnostic::set_phase("fe.loose_primary");
                 self.loose_resource_exists(api, &primary, &file) || {
                     if self.encode_native_string(&file).len() >= 0x60 {
                         return Err(VmError::Runtime(format!(
                             "指定されたファイル名 [ {file} ] は95文字を超えています"
                         )));
                     }
+                    crate::diagnostic::set_phase("fe.archive_entries");
                     !archive.is_empty()
                         && self
                             .archive_members(archive)
@@ -459,12 +465,33 @@ impl Vm {
                             .any(|member| api.archive_entry_exists(member, &file))
                 }
             }
-            None if is_absolute_resource_path(&file) => api.disk_file_exists(&file),
+            None if is_absolute_resource_path(&file) => {
+                crate::diagnostic::set_phase("fe.absolute");
+                api.disk_file_exists(&file)
+            }
             None => {
+                crate::diagnostic::set_phase("fe.loose_primary2");
                 self.loose_resource_exists(api, &primary, &file)
-                    || self.loose_resource_exists(api, &media, &file)
+                    || {
+                        crate::diagnostic::set_phase("fe.loose_media");
+                        self.loose_resource_exists(api, &media, &file)
+                    }
             }
         };
+        crate::diagnostic::set_phase("fe.done");
+        {
+            static FE_LOG: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            let interesting = archive.as_deref().is_some_and(|name| !name.is_empty());
+            if interesting && FE_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4000 {
+                tracing::info!(
+                    archive = archive.as_deref().unwrap_or(""),
+                    file,
+                    exists = found,
+                    "FileExists"
+                );
+            }
+        }
         Ok(Value::Int(i32::from(found)))
     }
 

@@ -159,6 +159,27 @@ pub fn lookup_profile(profile: NativeAbiProfile, group:u8, id:u16)->Option<Nativ
             (0x92, 0x0e) => (3, 0),
             (0x92, 0x0f) if matches!(profile, NativeAbiProfile::Modern | NativeAbiProfile::ModernFused) => (2, 0),
             (0x92, 0x99) => (7, 1),
+            // BGI 1.678 user-call table (e.g. Amairo Chocolata 3): the modern
+            // dialog family and the charset-filtered font-family enumeration
+            // return values. The recovered 1.622 GROUP_B0 table leaves these
+            // slots unregistered, so without this entry the VM computed the
+            // correct value and then discarded it (zero immediate outputs),
+            // making the script call Alloc(0) and hit BGI's fatal size check.
+            (0xb0, 0x60 | 0x6d) => (7, 1),
+            (0xb0, 0x61 | 0x66) => (1, 1),
+            (0xb0, 0x62 | 0x68 | 0x6a) => (3, 1),
+            (0xb0, 0x63 | 0x67) => (2, 1),
+            (0xb0, 0x6c) => (6, 1),
+            (0xb0, 0x6f) => (5, 1),
+            (0xb0, 0xc5) => (2, 1),
+            // 1.678's 0x81 dispatcher also registers these (NULL in the
+            // recovered 1.622 GROUP_81): window identity/resize and UTF-8
+            // conversion helpers that return values.
+            (0x81, 0x21) => (2, 0),
+            (0x81, 0x66) | (0x81, 0x67) => (1, 0),
+            (0x81, 0x6c) => (2, 1),
+            (0x81, 0xd8) => (2, 1),
+            (0x81, 0xda) => (3, 1),
             _ => return lookup(group, id),
         };
         return Some(NativeCallAbi { argc, stack_outputs, installs_procedure: false, raw_descriptor_bit8: stack_outputs != 0 });

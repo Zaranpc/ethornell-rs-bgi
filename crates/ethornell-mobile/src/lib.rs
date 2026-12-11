@@ -13,10 +13,13 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 const ABI: u32 = 1;
+/// YukiHub extension: host asks for full (unredacted) error diagnostics.
+/// Not part of upstream ABI v1; upstream hosts never set it.
+const FLAG_UNREDACTED_DIAGNOSTICS: u32 = 8;
 const ARG: i32 = -1;
 const HANDLE: i32 = -2;
 const BAD_ABI: i32 = -3;
@@ -79,6 +82,54 @@ thread_local! {
 }
 static NEXT: AtomicU64 = AtomicU64::new(1);
 static CONTEXT: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+/// YukiHub diagnostics extension (FLAG_UNREDACTED_DIAGNOSTICS): when set, the
+/// ABI returns the original engine error instead of the redacted class so the
+/// host can show/log it. Upstream hosts leave this false.
+static UNREDACTED_DIAGNOSTICS: AtomicBool = AtomicBool::new(false);
+/// YukiHub: the engine's own tracing output is captured into
+/// `<user_root>/engine.log` and the host app appends it to its public log.
+static ENGINE_LOG_FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+struct EngineLogWriter;
+impl std::io::Write for EngineLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match ENGINE_LOG_FILE.lock() {
+            Ok(mut guard) => match guard.as_mut() {
+                Some(file) => std::io::Write::write(file, buf),
+                None => Ok(buf.len()),
+            },
+            Err(_) => Ok(buf.len()),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Ok(mut guard) = ENGINE_LOG_FILE.lock()
+            && let Some(file) = guard.as_mut()
+        {
+            std::io::Write::flush(file)?;
+        }
+        Ok(())
+    }
+}
+/// Open a fresh engine log for this session and install the subscriber once.
+fn init_engine_log(user_root: &str) {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    let path = std::path::Path::new(user_root).join("engine.log");
+    if let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
+        && let Ok(mut guard) = ENGINE_LOG_FILE.lock()
+    {
+        *guard = Some(file);
+    }
+    INIT.call_once(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(|| EngineLogWriter)
+            .with_env_filter(tracing_subscriber::EnvFilter::new("info"))
+            .try_init();
+    });
+}
 fn fail(code: i32, message: impl Into<String>) -> i32 {
     ERROR.with(|e| *e.borrow_mut() = message.into());
     code
@@ -125,6 +176,10 @@ fn with_session(
     })
 }
 fn redact(message: &str) -> String {
+    if UNREDACTED_DIAGNOSTICS.load(Ordering::Relaxed) {
+        // YukiHub requested full diagnostics: bound the text, keep it as-is.
+        return message.chars().take(4000).collect();
+    }
     let mut result=redact_class(message);
     if let Some((_,context))=message.split_once("; host_runtime_diag:") {
         let fields=context.split(':').map(str::parse::<u64>).collect::<Result<Vec<_>,_>>();
@@ -288,7 +343,49 @@ pub unsafe extern "C" fn ethornell_android_build_info(out: *mut u8, capacity: u3
 pub unsafe extern "C" fn ethornell_android_last_error(out: *mut u8, capacity: u32) -> i32 {
     guarded(|| ERROR.with(|e| unsafe { copy_string(&e.borrow(), out, capacity) }))
 }
+/// Async-signal-safe snapshot for the Android native crash handler: copies
+/// the current phase literal bytes without locks or allocation.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn ethornell_android_phase_raw(out: *mut u8, capacity: u32) -> u32 {
+    let (ptr, len) = ethornell_app::host_runtime::step_phase_raw_parts();
+    if out.is_null() || capacity == 0 || ptr.is_null() {
+        return 0;
+    }
+    let n = len.min(capacity as usize);
+    unsafe { std::ptr::copy_nonoverlapping(ptr, out, n) };
+    n as u32
+}
+
+/// Last dispatched native opcode, packed as group << 16 | id (0 = none).
+#[unsafe(no_mangle)]
+pub extern "C" fn ethornell_android_last_native_raw() -> u32 {
+    ethornell_app::current_native_call_raw()
+}
+/// YukiHub extension: watchdog summary "phase|group|id" for the last
+/// dispatched native opcode (0|0 when none). Safe to poll from another thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ethornell_android_watch(out: *mut u8, capacity: u32) -> i32 {
+    guarded(|| {
+        let phase = ethornell_app::host_runtime::step_phase();
+        let (group, id) = ethornell_app::current_native_call_diagnostic().unwrap_or((0, 0));
+        let text = format!(
+            "{phase}|{group}|{id}|{}|{}|{}",
+            ethornell_app::current_file_exists_diagnostic(),
+            ethornell_app::vm_file_exists_args(),
+            ethornell_app::vm_diagnostic_phase()
+        );
+        unsafe { copy_string(&text, out, capacity) }
+    })
+}/// YukiHub extension: the host-runtime phase the engine is currently in.
+/// A blocked session leaves this at the last entered phase, letting the
+/// Android host log where it stopped even while the engine thread is stuck.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ethornell_android_phase(out: *mut u8, capacity: u32) -> i32 {
+    guarded(|| {
+        let phase = ethornell_app::host_runtime::step_phase();
+        unsafe { copy_string(&phase, out, capacity) }
+    })
+}#[unsafe(no_mangle)]
 pub extern "C" fn ethornell_android_init_context(vm: *mut c_void, context: *mut c_void) -> i32 {
     guarded(|| {
         if vm.is_null() || context.is_null() {
@@ -329,12 +426,16 @@ pub unsafe extern "C" fn ethornell_android_create(config: *const ConfigV1, out: 
             return fail(BAD_ABI, "unsupported ABI version");
         }
         if config.reserved != [0; 4]
-            || config.flags & !7 != 0
+            || config.flags & !15 != 0
             || config.text_encoding > 1
             || config.backend > 2
         {
             return fail(ARG, "invalid config fields");
         }
+        UNREDACTED_DIAGNOSTICS.store(
+            config.flags & FLAG_UNREDACTED_DIAGNOSTICS != 0,
+            Ordering::Relaxed,
+        );
         #[cfg(target_os = "android")]
         if CONTEXT.lock().map(|c| c.is_none()).unwrap_or(true) {
             return fail(STATE, "initialize Android context before create");
@@ -352,6 +453,7 @@ pub unsafe extern "C" fn ethornell_android_create(config: *const ConfigV1, out: 
         if root.is_empty() || user.is_empty() {
             return fail(ARG, "resource/user root required");
         }
+        init_engine_log(&user);
         let config = HostConfig {
             resource_root: root.into(),
             user_root: user.into(),
@@ -387,7 +489,22 @@ pub unsafe extern "C" fn ethornell_android_create(config: *const ConfigV1, out: 
                         },
                     )
                 });
-                unsafe {
+                // YukiHub: phase watchdog. If the engine blocks (video/GPU/
+                // VM stall), the last phase stays in the engine log so the
+                // next launch can show where it stopped.
+                static WATCHDOG: std::sync::Once = std::sync::Once::new();
+                WATCHDOG.call_once(|| {
+                    let _ = std::thread::Builder::new()
+                        .name("ethornell-watchdog".into())
+                        .spawn(|| loop {
+                            std::thread::sleep(std::time::Duration::from_secs(5));
+                            tracing::info!(
+                                phase = %ethornell_app::host_runtime::step_phase(),
+                                native = ?ethornell_app::current_native_call_diagnostic(),
+                                "watchdog"
+                            );
+                        });
+                });                unsafe {
                     *out = handle;
                 }
                 0

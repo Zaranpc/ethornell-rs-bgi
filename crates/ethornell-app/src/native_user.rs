@@ -537,6 +537,12 @@ impl NativeUserState {
     /// sub_469110: whether a face id was interned.
     pub(super) fn font_name_known(&self, id: i32) -> bool {
         self.fonts.values().any(|record| record.id == id)
+    }    /// YukiHub: a Windows-persisted script/config may reference font ids the
+    /// portable host never interns (it enumerates only its substituted CJK
+    /// faces). Fall back to the stock Gothic face (id 0, always interned)
+    /// instead of aborting the VM with a script error.
+    pub(crate) fn resolve_font_id(&self, id: i32) -> i32 {
+        if self.font_face(id).is_some() { id } else { 0 }
     }
 
     fn intern_font(&mut self, name: String, option: i32) -> i32 {
@@ -1303,6 +1309,7 @@ impl RuntimeTraceApi {
                 let style = pop_int_value(stack).unwrap_or_default();
                 let font_size = pop_int_value(stack).unwrap_or_default();
                 let font_id = pop_int_value(stack).unwrap_or_default();
+                let font_id = self.native_user.resolve_font_id(font_id);
                 let text = pop_string_value(stack).unwrap_or_default();
                 let y = pop_int_value(stack).unwrap_or_default();
                 let x = pop_int_value(stack).unwrap_or_default();
@@ -1409,6 +1416,7 @@ impl RuntimeTraceApi {
                 let max_chars = pop_int_value(stack).unwrap_or_default();
                 let font_size = pop_int_value(stack).unwrap_or_default();
                 let font_id = pop_int_value(stack).unwrap_or_default();
+                let font_id = self.native_user.resolve_font_id(font_id);
                 let height = pop_int_value(stack).unwrap_or_default();
                 let width = pop_int_value(stack).unwrap_or_default();
                 let y = pop_int_value(stack).unwrap_or_default();

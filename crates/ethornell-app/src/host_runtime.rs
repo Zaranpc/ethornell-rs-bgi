@@ -100,6 +100,34 @@ pub struct HostConfig {
     pub trace: bool,
     pub silent: bool,
 }
+/// YukiHub watchdog: the phase the host runtime is currently executing. A
+/// blocked engine (video/GPU/VM stall) leaves this at the last entered phase,
+/// which the Android host exports into its log for diagnosis.
+static STEP_PHASE: std::sync::Mutex<&'static str> = std::sync::Mutex::new("idle");
+/// Lock-free mirror for native crash handlers: phase literals are `'static`,
+/// so only the pointer and length need to be published atomically.
+static STEP_PHASE_PTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static STEP_PHASE_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(crate) fn set_step_phase(phase: &'static str) {
+    if let Ok(mut slot) = STEP_PHASE.lock() {
+        *slot = phase;
+    }
+    let bytes = phase.as_bytes();
+    STEP_PHASE_PTR.store(bytes.as_ptr() as usize, std::sync::atomic::Ordering::Relaxed);
+    STEP_PHASE_LEN.store(bytes.len(), std::sync::atomic::Ordering::Relaxed);
+}
+pub fn step_phase() -> String {
+    STEP_PHASE
+        .lock()
+        .map(|phase| (*phase).to_string())
+        .unwrap_or_default()
+}
+/// Async-signal-safe phase snapshot: no locks, no allocation.
+pub fn step_phase_raw_parts() -> (*const u8, usize) {
+    let ptr = STEP_PHASE_PTR.load(std::sync::atomic::Ordering::Relaxed) as *const u8;
+    let len = STEP_PHASE_LEN.load(std::sync::atomic::Ordering::Relaxed);
+    (ptr, len)
+}
 #[derive(Clone, Debug)]
 pub struct HostEvent {
     pub kind: u32,
@@ -123,6 +151,17 @@ pub(super) struct HostServices {
 impl HostServices {
     pub(super) fn has_fatal_error(&self) -> bool {
         self.fatal.is_some()
+    }
+
+    /// Host-visible diagnostic line (event kind 1). Used for script errors
+    /// whose native message box is suppressed in host-driven runs.
+    pub(super) fn diagnostic(&mut self, text: String) {
+        self.events.push_back(HostEvent {
+            kind: 1,
+            code: 0,
+            request_id: 0,
+            text,
+        });
     }
 
     #[cfg(target_os = "vita")]
@@ -250,6 +289,7 @@ impl HostRuntime {
         Self::create_with_policy(config,policy)
     }
     fn create_with_policy(config:HostConfig,policy:file_policy::FilePolicy)->Result<Self> {
+        set_step_phase("create.policy");
         let writer_lock = policy.lock_writer()?;
         policy.validate_resource_tree().map_err(|e| {
             EthornellError::Other(format!("host_policy:301:{}", e.raw_os_error().unwrap_or(0)))
@@ -262,7 +302,9 @@ impl HostRuntime {
         let font_fallback = FontFallback::ios(encoding.scenario() == encoding_rs::GBK, config.strict);
         #[cfg(not(target_os = "ios"))]
         let font_fallback = FontFallback::default();
+        set_step_phase("create.manager");
         let manager = policy.open_manager_with_encoding(encoding.system())?.for_native_bootstrap(None)?;
+        set_step_phase("create.font");
         let font = match (config.font_data, config.font_path.as_deref()) {
             (Some(bytes), _) => {
                 ethornell_render::FontProvider::load_bytes(bytes, config.font_face_index)?
@@ -291,9 +333,11 @@ impl HostRuntime {
                 }
             }
         };
+        set_step_phase("create.bootstrap");
         let bytes = manager.read_decoded_from_archive("system.arc", "ipl._bp")?;
         let mut runtime = file_policy::scope(&policy, || {
             snapshot::with_font_fallback(&font, &font_fallback, || {
+                set_step_phase("create.vm");
                 let runtime = RuntimeEngine::new_explicit(
                     "system.arc:ipl._bp",
                     &bytes,
@@ -325,6 +369,7 @@ impl HostRuntime {
         runtime.api.title_compatibility_render_fallback = false;
         runtime.api.legacy_scenario_mode_input = false;
         runtime.api.call_coverage_enabled = false;
+        set_step_phase("create.audio");
         let audio = if config.silent {
             None
         } else {
@@ -341,6 +386,7 @@ impl HostRuntime {
             }
             .into(),
         });
+        set_step_phase("create.done");
         Ok(Self {
             runtime,
             policy,
@@ -469,7 +515,8 @@ impl HostRuntime {
     pub fn show_console_notice(&mut self, text: Option<String>) -> Result<()> {
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.set_notice(text);
-            renderer.render()?;
+            set_step_phase("step.render");
+        renderer.render()?;
         }
         Ok(())
     }
@@ -689,7 +736,8 @@ impl HostRuntime {
         Ok(())
     }
     pub fn step(&mut self, now: u64) -> Result<()> {
-        self.scope(|this| {
+        set_step_phase("step");
+        let result = self.scope(|this| {
             this.step_inner(now).map_err(|error| {
                 let report = this.runtime.last_report.as_ref();
                 let reason = report
@@ -760,15 +808,19 @@ impl HostRuntime {
                     opcode.map(|o| u32::from(o.id)).unwrap_or(u32::MAX)
                 ))
             })
-        })
+        });
+        set_step_phase("idle");
+        result
     }
     fn step_inner(&mut self, now: u64) -> Result<()> {
+        set_step_phase("step.audio");
         self.sync_audio()?;
         if self.closed || self.audio_suspended {
             self.last_tick = None;
             self.tick_remainder_ns = 0;
             return Ok(());
         }
+        set_step_phase("step.frame");
         let Some(raw_elapsed) = admit_step(&mut self.last_tick, &mut self.tick_remainder_ns, now)?
         else {
             return Ok(());
@@ -843,6 +895,7 @@ impl HostRuntime {
         if std::mem::take(&mut self.runtime.api.pending_window_close_request) {
             self.request_close()?;
         }
+        set_step_phase("step.prepare");
         let Some(renderer) = self.renderer.as_mut() else {
             return Ok(());
         };
@@ -864,6 +917,7 @@ impl HostRuntime {
         self.runtime.api.performance_profile.end(changed);
         #[cfg(target_os = "vita")]
         let render_start = Instant::now();
+        set_step_phase("step.render");
         renderer.render()?;
         #[cfg(target_os = "vita")]
         if update_start.elapsed() >= Duration::from_millis(80)

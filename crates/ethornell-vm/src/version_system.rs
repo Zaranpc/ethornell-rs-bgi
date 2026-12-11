@@ -279,13 +279,16 @@ impl Vm {
         }
         let legacy_conversion = group == 0x81 && id == 0x21
             && matches!(self.native_abi_profile, NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern);
+        // 1.678-era engines (the `Modern` profile) ship the same native
+        // version-system family as 1.685+/fused builds; the recovered 1.622
+        // GROUP_81 table leaves most of these slots NULL.
         if !legacy_conversion && !matches!(
             self.native_abi_profile,
-            NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused
+            NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused | NativeAbiProfile::Modern
         ) {
             return Ok(None);
         }
-        let modern = self.native_abi_profile == NativeAbiProfile::ModernFused;
+        let modern = matches!(self.native_abi_profile, NativeAbiProfile::Modern | NativeAbiProfile::ModernFused);
         let probe_limit = if modern { 6 } else { 3 };
         Ok(Some(match (group, id) {
             (0x80, 0xec..=0xee) => self.execute_native_extension(api,id)?,

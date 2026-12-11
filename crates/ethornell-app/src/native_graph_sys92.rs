@@ -186,6 +186,7 @@ impl RuntimeTraceApi {
                 let mut source=pop_args(stack,if id==0x1c {10}else{11});source.reverse();
                 let int=|i:usize|source.get(i).map(value_to_i32).unwrap_or_default();
                 let (bitmap,x,y,font,size,width_percent)=(int(0),int(1),int(2),int(4),int(5),int(6));
+                let font = self.native_user.resolve_font_id(font);
                 // sub_4866A0 / sub_486850: sub_4986D0, sub_498660, then
                 // sub_403600 / sub_403680: bitmap, size, width.
                 let fail=|text:String|Some(Err(ethornell_vm::VmError::Runtime(text)));
@@ -217,6 +218,7 @@ impl RuntimeTraceApi {
                 let text = source.get(3).and_then(value_to_string).unwrap_or_default();
                 let (font, size, bold, spacing, packed_rgb) =
                     (int(4), int(5), int(6), int(7), int(8));
+                let font = self.native_user.resolve_font_id(font);
                 let fail = |text: String| Some(Err(ethornell_vm::VmError::Runtime(text)));
                 // sub_486A10: sub_4986D0, sub_498660, then sub_4039E0.
                 if let Err(error) = target_checks::bitmap(bitmap) {

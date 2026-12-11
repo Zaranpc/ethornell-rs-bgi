@@ -72,6 +72,17 @@ pub(crate) struct ScenarioPlayback {
     wait_return_ready: bool,
     awaiting_external_script: Option<PendingExternalScript>,
     external_call_stack: Vec<ExternalBcsFrame>,
+    /// Scripts loaded without a transfer (library `.bcs` such as `_TakeOverBG`).
+    /// They stay addressable so `resolve("name")` + `call` can enter them.
+    library_programs: Vec<LoadedProgram>,
+    pending_call_program: Option<usize>,
+    library_miss_log: u32,
+}
+
+#[derive(Debug, Clone)]
+struct LoadedProgram {
+    program: BcsProgram,
+    address_to_pc: std::collections::HashMap<u32, usize>,
 }
 
 #[derive(Debug)]
@@ -98,6 +109,10 @@ enum ResolvedSymbol {
     External {
         file: String,
         symbol: Option<String>,
+    },
+    Loaded {
+        index: usize,
+        base: u32,
     },
 }
 
@@ -155,9 +170,15 @@ impl ScenarioPlayback {
             wait_return_ready: false,
             awaiting_external_script: None,
             external_call_stack: Vec::new(),
+            library_programs: Vec::new(),
+            pending_call_program: None,
+            library_miss_log: 0,
         })
     }
 
+    pub(crate) fn is_completed(&self) -> bool {
+        self.completed
+    }
     pub(crate) fn instruction_count(&self) -> usize {
         self.program.commands.len()
     }
@@ -167,7 +188,50 @@ impl ScenarioPlayback {
     }
 
     pub(crate) fn append_bcs(&mut self, bytes: &[u8]) -> Option<usize> {
-        self.append_program(parse_bcs(bytes)?)
+        let program = parse_bcs(bytes)?;
+        let count = program.commands.len();
+        if self.awaiting_external_script.is_none() {
+            // A plain load (library script): keep it alive without disturbing
+            // the running program, so function-table resolves can reach it.
+            let address_to_pc = program
+                .commands
+                .iter()
+                .enumerate()
+                .map(|(pc, command)| (command.addr, pc))
+                .collect();
+            tracing::info!(
+                subs = program.subs.len(),
+                commands = count,
+                loaded = self.library_programs.len() + 1,
+                "BCS library program registered"
+            );
+            self.library_programs.push(LoadedProgram { program, address_to_pc });
+            if self.library_programs.len() > 32 {
+                self.library_programs.remove(0);
+            }
+            return Some(count);
+        }
+        self.append_program(program)
+    }
+
+    fn find_library_symbol(&self, symbol: &str) -> Option<(usize, u32)> {
+        for (index, loaded) in self.library_programs.iter().enumerate().rev() {
+            if let Some(found) = loaded
+                .program
+                .symbols
+                .iter()
+                .find(|candidate| candidate.name == symbol)
+            {
+                return Some((index, found.addr));
+            }
+        }
+        None
+    }
+
+    fn library_pc(&self, index: usize, address: u32) -> Option<usize> {
+        self.library_programs
+            .get(index)
+            .and_then(|loaded| loaded.address_to_pc.get(&address).copied())
     }
 
     fn append_program(&mut self, program: BcsProgram) -> Option<usize> {
@@ -290,6 +354,13 @@ impl ScenarioPlayback {
                                 (Some(ResolvedSymbol::Local(base)), BcsValue::Addr(offset)) => {
                                     BcsValue::Addr(base.wrapping_add(offset as u32) as i32)
                                 }
+                                (
+                                    Some(ResolvedSymbol::Loaded { index, base }),
+                                    BcsValue::Addr(offset),
+                                ) => {
+                                    self.pending_call_program = Some(*index);
+                                    BcsValue::Addr(base.wrapping_add(offset as u32) as i32)
+                                }
                                 (_, value) => value,
                             }),
                     );
@@ -326,6 +397,33 @@ impl ScenarioPlayback {
             }
             Some("call") => {
                 let target = self.pop_address();
+                if let Some(index) = self.pending_call_program.take() {
+                    if let Some(pc) = self.library_pc(index, target as u32) {
+                        if let Some(loaded) = self.library_programs.get(index) {
+                            tracing::info!(
+                                index,
+                                target = format_args!("0x{:08X}", target as u32),
+                                "BCS library call transfer"
+                            );
+                            let program = loaded.program.clone();
+                            let address_to_pc = loaded.address_to_pc.clone();
+                            self.external_call_stack.push(ExternalBcsFrame {
+                                program: std::mem::replace(&mut self.program, program),
+                                address_to_pc: std::mem::replace(
+                                    &mut self.address_to_pc,
+                                    address_to_pc,
+                                ),
+                                pc: std::mem::replace(&mut self.pc, pc),
+                                operand_stack: std::mem::take(&mut self.operand_stack),
+                                memory: std::mem::take(&mut self.memory),
+                                call_stack: std::mem::take(&mut self.call_stack),
+                                pending_arg_count: self.pending_arg_count.take(),
+                                resolved_symbol: self.resolved_symbol.take(),
+                            });
+                            return;
+                        }
+                    }
+                }
                 self.call_stack.push(self.pc);
                 self.jump_to(target);
             }
@@ -524,7 +622,19 @@ impl ScenarioPlayback {
             .find(|candidate| candidate.name == symbol)
             .map(|candidate| ResolvedSymbol::Local(candidate.addr));
         if self.resolved_symbol.is_none() {
-            tracing::warn!(symbol, "BCS local symbol missing from resolver table");
+            if let Some((index, base)) = self.find_library_symbol(&symbol) {
+                tracing::info!(symbol, index, base = format_args!("0x{base:08X}"), "BCS resolve via library program");
+                self.resolved_symbol = Some(ResolvedSymbol::Loaded { index, base });
+                return;
+            }
+            if self.library_miss_log < 64 {
+                self.library_miss_log += 1;
+                tracing::warn!(
+                    symbol,
+                    libraries = self.library_programs.len(),
+                    "BCS symbol missing from every loaded script"
+                );
+            }
         }
     }
 

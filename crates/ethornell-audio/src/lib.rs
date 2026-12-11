@@ -139,6 +139,21 @@ fn read_u32(data: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes))
 }
 
+/// Kira gives every sound handle an eight-slot command queue. A script can
+/// issue more fade/stop ticks than the renderer drains, or address a sound the
+/// mixer already retired; that must not abort the whole session. Drop only the
+/// queue-full error and let the next tick retry once the renderer catches up.
+fn tolerate_command(
+    result: std::result::Result<(), kira::CommandError>,
+    what: &str,
+) -> Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(kira::CommandError::CommandQueueFull) => Ok(()),
+        Err(error) => Err(EthornellError::Other(format!("{what}: {error}"))),
+    }
+}
+
 pub struct AudioSystem<B: Backend = PlatformBackend> {
     manager: AudioManager<B>,
     volume: f64,
@@ -166,7 +181,14 @@ impl AudioSystem {
     }
 
     pub fn new() -> Result<Self> {
-        Self::with_settings(AudioManagerSettings::default())
+        // One scene transition can enqueue far more channel volume/play edges
+        // than Kira's 128-command default before the audio callback drains
+        // them (mobile titles such as Amairo Chocolata 1/2 hit this at new
+        // game and the strict host path aborts the whole session on
+        // CommandQueueFull). Keep a bounded but much larger queue.
+        let mut settings = AudioManagerSettings::default();
+        settings.capacities.command_capacity = 8192;
+        Self::with_settings(settings)
     }
 }
 
@@ -530,14 +552,10 @@ impl<B: Backend> AudioSystem<B> {
             ..Tween::default()
         };
         if let Some(handle) = self.streams.get_mut(&channel) {
-            return handle
-                .stop(tween)
-                .map_err(|err| EthornellError::Other(format!("audio channel stop failed: {err}")));
+            return tolerate_command(handle.stop(tween), "audio channel stop failed");
         }
         if let Some(handle) = self.channels.get_mut(&channel) {
-            handle.stop(tween).map_err(|err| {
-                EthornellError::Other(format!("audio channel stop failed: {err}"))
-            })?;
+            tolerate_command(handle.stop(tween), "audio channel stop failed")?;
         }
         Ok(())
     }
@@ -567,7 +585,7 @@ impl<B: Backend> AudioSystem<B> {
         } else {
             return Ok(());
         };
-        result.map_err(|err| EthornellError::Other(format!("audio channel pause failed: {err}")))
+        tolerate_command(result, "audio channel pause failed")
     }
 
     pub fn set_channel_volume(&mut self, channel: i32, volume: f64, fade_ms: u64) {
@@ -586,18 +604,16 @@ impl<B: Backend> AudioSystem<B> {
             ..Tween::default()
         };
         if let Some(handle) = self.streams.get_mut(&channel) {
-            return handle
-                .set_volume(volume.clamp(0.0, 1.0), tween)
-                .map_err(|err| {
-                    EthornellError::Other(format!("audio channel volume failed: {err}"))
-                });
+            return tolerate_command(
+                handle.set_volume(volume.clamp(0.0, 1.0), tween),
+                "audio channel volume failed",
+            );
         }
         if let Some(handle) = self.channels.get_mut(&channel) {
-            handle
-                .set_volume(volume.clamp(0.0, 1.0), tween)
-                .map_err(|err| {
-                    EthornellError::Other(format!("audio channel volume failed: {err}"))
-                })?;
+            tolerate_command(
+                handle.set_volume(volume.clamp(0.0, 1.0), tween),
+                "audio channel volume failed",
+            )?;
         }
         Ok(())
     }

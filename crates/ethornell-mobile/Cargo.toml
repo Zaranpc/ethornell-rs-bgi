@@ -12,6 +12,8 @@ name = "ethornell_mobile"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
+tracing.workspace = true
+tracing-subscriber.workspace = true
 ethornell-app = { path = "../ethornell-app", default-features = false, features = ["host-driven"] }
 
 [target.'cfg(target_os = "android")'.dependencies]

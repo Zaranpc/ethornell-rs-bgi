@@ -483,7 +483,7 @@ impl RuntimeTraceApi {
         let target = at(13);
         let fail = |text: String| Err(ethornell_vm::VmError::Runtime(text));
         crate::target_checks::bitmap(target)?;
-        let font = at(7);
+        let font = self.native_user.resolve_font_id(at(7));
         if self.native_user.font_face(font).is_none() {
             return fail(format!("無効なフォント番号 [ {font} ] が指定されました"));
         }

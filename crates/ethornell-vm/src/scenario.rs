@@ -100,6 +100,18 @@ impl Vm {
         Ok(())
     }
 
+    /// YukiHub: name of the loaded `.bcs` whose code covers this address, used
+    /// to recognise script-function calls that need the BCS interpreter.
+    pub(crate) fn bcs_script_for_address(&self, ptr: u32) -> Option<String> {
+        let addr = self.memory_addr(ptr);
+        self.loaded_bcs_ranges
+            .iter()
+            .find(|range| {
+                addr >= range.base.saturating_add(range.code_start)
+                    && addr < range.base.saturating_add(range.code_end)
+            })
+            .map(|range| range.script_name.clone())
+    }
     pub(crate) fn scenario_guarded_read_int(&self, ptr: u32, width: u8) -> Option<u32> {
         if width < 2 || self.loaded_bcs_ranges.is_empty() {
             return None;
@@ -256,17 +268,57 @@ impl Vm {
         if program.subs.is_empty() {
             return Ok(0);
         }
-        let Some(handle) = self.read_raw_u32(SCRIPT_FUNCTION_TABLE_SLOT) else {
-            return Ok(0);
-        };
-        if handle == 0 || !self.record_tables.contains_key(&self.value_key(handle)) {
+        // BGI 1.678 opens the .bcs function table from script code with
+        // `RecordTableOpen(1832, 8)`, so learn the slot instead of assuming the
+        // 1.622 address 1768 (which is an unrelated flag in these games).
+        let mut slot = self.script_function_table_slot;
+        if slot == 0 {
+            slot = 1832;
+        }
+        let mut handle = self.read_raw_u32(slot).unwrap_or(0);
+        let mut open = handle != 0
+            && self
+                .record_tables
+                .contains_key(&self.value_key(handle));
+        if !open && slot != SCRIPT_FUNCTION_TABLE_SLOT {
+            handle = self.read_raw_u32(SCRIPT_FUNCTION_TABLE_SLOT).unwrap_or(0);
+            if handle != 0 && self.record_tables.contains_key(&self.value_key(handle)) {
+                slot = SCRIPT_FUNCTION_TABLE_SLOT;
+                open = true;
+            }
+        }
+        tracing::info!(
+            slot,
+            handle,
+            open,
+            subs = program.subs.len(),
+            "ScenarioFunctionTable"
+        );
+        if !open {
+            // The target opens this table in native code. Own it so the
+            // library `.bcs` subs are registered and can be looked up.
+            handle = self.sys_engine_function_table();
+            open = true;
+        }
+        if !open {
             tracing::warn!(subs = program.subs.len(), "BCS function table is not open");
             return Ok(0);
         }
 
-        let script_index = self
+        // The descriptor's script index identifies the loaded script slot in the
+        // interpreter's script table. Derive it from our own registration order
+        // (the 1.622 global address is meaningless in 1.678 builds).
+        let legacy_index = self
             .read_raw_u32(SCRIPT_INFO_COUNT_SLOT)
             .unwrap_or_default();
+        let script_index = self.script_register_count;
+        self.script_register_count = self.script_register_count.wrapping_add(1);
+        tracing::info!(
+            script_index,
+            legacy_index,
+            subs = program.subs.len(),
+            "ScenarioScriptIndex"
+        );
         let bcs_base = self.memory_addr(bcs_base);
         if std::env::var_os("DEBUG").is_some() {
             tracing::info!(
@@ -277,12 +329,24 @@ impl Vm {
             );
         }
         let descriptor = self.alloc_heap(8);
+        let mut logged = 0usize;
         for sub in &program.subs {
             self.write_int(descriptor, 2, script_index)?;
             let address = bcs_base
                 .saturating_add(program.code_start as u32)
                 .saturating_add(sub.addr);
             self.write_int(descriptor.saturating_add(4), 2, address)?;
+            if logged < 4 {
+                tracing::info!(
+                    handle,
+                    slot_value = self.read_raw_u32(slot).unwrap_or(0),
+                    script_index,
+                    name = sub.name.as_str(),
+                    address = format_args!("0x{address:08X}"),
+                    "ScenarioFunctionRegistered"
+                );
+                logged += 1;
+            }
             self.sys_record_table_copy(handle, Value::Str(sub.name.clone()), descriptor)?;
         }
         Ok(program.subs.len())
