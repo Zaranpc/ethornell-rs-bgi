@@ -7,10 +7,15 @@
 > - BGI 原引擎由 **BURIKO（Buriko General Interpreter / Ethornell）** 开发；
 > - 本仓库是对上述重实现的社区分支，保留上游全部版权与许可证声明，修改文件仍按 **MPL-2.0** 提供。
 
+![巧可甜恋3 标题画面（Android 实机）](images/amachoco3-title.jpg)
+
+*《巧可甜恋3》（Amairo Chocolata 3，BGI 1.678）通过 YukiHub Plus 的 BGI 宿主在 Android 实机上运行到标题画面。
+当前“标题 → 选择分支 → 进入剧本”仍受下方已知问题影响。*
+
 ## 这个分支解决什么
 
 上游 ethornell-rs 以桌面端为主。本分支补上 Android 宿主与 BGI 1.678 的兼容性，
-目的是让 **[YukiHub](https://github.com/xm486/YukiHub) 的 BGI 入口能够完整运行《巧可甜恋》系列**，
+目的是让 **[YukiHub Plus](https://github.com/Zaranpc/YukiHub-Plus) 的 BGI 入口能够完整运行《巧可甜恋》系列**，
 尤其是《巧可甜恋3》（Amairo Chocolata 3，BGI 1.678）——它在 Android 上会卡在
 “标题 → 选择分支 → 进入剧本”这一步。
 
@@ -92,10 +97,11 @@ FreeProgram Program(sysprg.arc:episode._bp)   → 重建标题
 日志为追加写入、每行带时间戳；其中 `[ENGINE]` 行是引擎内部 tracing 的增量镜像，
 `[WATCH]` 行每 5 秒记录一次引擎阶段，`[PERF]` 行记录超过 500ms 的帧。
 需要更详细的原生调用时可同时提供 `adb logcat -s EthornellActivity` 的输出。
-## 与 YukiHub 的关系
+## 与 YukiHub Plus 的关系
 
-YukiHub 使用本分支构建 `libethornell_mobile.so`，其 JNI 桥（`ethornell_bridge.c`）属于
-YukiHub 自身代码（GPL-3.0），只通过公开的 `ethornell_android_*` C ABI 与本库交互。
+本分支由 [YukiHub Plus](https://github.com/Zaranpc/YukiHub-Plus) 使用：
+YukiHub Plus 用本分支构建 `libethornell_mobile.so`，其 JNI 桥（`ethornell_bridge.c`）属于
+YukiHub Plus 自身代码（GPL-3.0），只通过公开的 `ethornell_android_*` C ABI 与本库交互。
 本分支不包含任何游戏数据。
 
 ## 致谢（本分支新增）
