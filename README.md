@@ -90,8 +90,9 @@ FreeProgram Program(sysprg.arc:episode._bp)   → 重建标题
 
 1. 复现问题（例如：标题 → 选择分支 → 回标题）；
 2. 等 5～10 秒，让日志把引擎内部记录镜像进公开日志；
-3. 取出 `/storage/emulated/0/Galgame/yukihub_ethornell.log`
-   （扫描根不可写时在 `/storage/emulated/0/Download/yukihub_ethornell.log`）；
+3. 取出日志 `yukihub_ethornell.log`：它写在**你配置的扫描根目录**下（取包含该游戏路径的最长扫描根，
+   例如扫描根 `/storage/emulated/0/Galgame` 时文件就是该目录下的 `yukihub_ethornell.log`；
+   扫描根不可写时退到 `/storage/emulated/0/Download/yukihub_ethornell.log`）；
 4. 一并提供：设备型号、Android 版本、游戏名与引擎版本（标题窗口或 `BGI.gdb` 中的 `1.xxx`）。
 
 日志为追加写入、每行带时间戳；其中 `[ENGINE]` 行是引擎内部 tracing 的增量镜像，
