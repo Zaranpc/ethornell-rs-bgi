@@ -40,6 +40,58 @@
 - **剧本播放**：影子 BCS 解释器可由 VM 解码后的 `.bcs` 载入驱动，库脚本保持可寻址，
   以便 `resolve`/`call` 进入。
 
+## 当前已知问题（2026-12）
+
+### 1. 《巧可甜恋3》：选择分支后返回标题，无法进入剧本（严重）
+
+**现象**：从标题进入分支选择菜单（みくりアフター 等），点击任意分支后画面淡出并重新回到标题，
+无法进入剧情，游戏并未崩溃。
+
+**日志证据**（YukiHub 的 `yukihub_ethornell.log`）：
+
+```
+FileExists data01xxx.arc AC3_01mikuri exists=true
+ScenarioLoadedFilePreprocess script_name="setupforepisode._bs" bytes=730
+ScenarioFunctionTable slot=1832 handle=31 open=true subs=1
+ScenarioFunctionRegistered name="_TakeOverBG" ...
+# 之后 scrmain._bp 反复循环：
+81:0F IsMainWindowMinimized / 80:8A SetReadFlagRange /
+80:17 QueryConfiguredInputGate / 80:8B QueryReadFlagBit
+# 约 5 秒后：
+FreeProgram Program(sysprg.arc:episode._bp)   → 重建标题
+```
+
+**已确认**：函数表（slot 1832）与库脚本注册都成功，剧本名解析（大小写、`data01xxx.arc`
+通配归档）也正常；失败点在于 **VM 尚未执行 `setupforepisode._bs` 里的 BCS 代码**，
+没有出现 `BCS code call target` 记录，BP 侧的消息等待循环等不到剧本推进，随后主动放弃并回到标题。
+
+**根因**：BP 解释器可以通过函数表取到 BCS 函数描述符，但 VM 缺少“把控制权交给 BCS 解释器”
+的执行入口；影子剧本播放器需要由 `setupforepisode._bs` 的载入来启动，当前尚未接通。
+
+**状态**：修复中。欢迎附日志反馈。
+
+### 2. EVB 新容器未实现（中等）
+
+本作 `ev.arc` / `mov.arc` / `text.arc` / `ui.arc`（约 1.14GB）使用 `EVB\0` 容器，
+当前只支持 `BURIKO ARC20` 归档，EVB 内的资源不可见。`StringsDB` 等少量查询会返回不存在
+（原版同样如此，不影响标题与菜单）。
+
+### 3. 其他
+
+- 影片仅 MPEG；SWF/WMV/BMV/MP4/IME/CDDA 未实现；
+- 部分字体未安装时会回退到替代字体。
+
+## 如何反馈日志
+
+1. 复现问题（例如：标题 → 选择分支 → 回标题）；
+2. 等 5～10 秒，让日志把引擎内部记录镜像进公开日志；
+3. 取出 `/storage/emulated/0/Galgame/yukihub_ethornell.log`
+   （扫描根不可写时在 `/storage/emulated/0/Download/yukihub_ethornell.log`）；
+4. 一并提供：设备型号、Android 版本、游戏名与引擎版本（标题窗口或 `BGI.gdb` 中的 `1.xxx`）。
+
+日志为追加写入、每行带时间戳；其中 `[ENGINE]` 行是引擎内部 tracing 的增量镜像，
+`[WATCH]` 行每 5 秒记录一次引擎阶段，`[PERF]` 行记录超过 500ms 的帧。
+需要更详细的原生调用时可同时提供 `adb logcat -s EthornellActivity` 的输出。
 ## 与 YukiHub 的关系
 
 YukiHub 使用本分支构建 `libethornell_mobile.so`，其 JNI 桥（`ethornell_bridge.c`）属于
