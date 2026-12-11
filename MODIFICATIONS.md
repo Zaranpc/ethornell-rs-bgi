@@ -1,7 +1,7 @@
 # Modifications in this fork
 
 Base: `ethornell-rs` (MPL-2.0), upstream `xmoezzz/ethornell-rs`.
-Maintainer: GitHub user `Zaranpc`.
+Maintained by this repository's fork owner (see the GitHub repository metadata).
 
 The fork keeps the upstream engine architecture (host-driven `ethornell-app`, VM in
 `ethornell-vm`, script parsing in `ethornell-script`) and adds Android support and

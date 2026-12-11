@@ -6,7 +6,7 @@ licensed under the **Mozilla Public License 2.0** (see `LICENSE`).
 The fork keeps the upstream license and copyright notices unchanged. Files modified by
 this fork remain under MPL-2.0; see `MODIFICATIONS.md` for the list of changes.
 
-Maintainer: GitHub user `Zaranpc`.
+Maintained by this repository's fork owner (see the GitHub repository metadata).
 
 ## Privacy
 
